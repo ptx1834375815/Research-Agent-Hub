@@ -1,5 +1,8 @@
 # Research-Agent-Hub
 
+
+![Overview Architecture](assets/overview.png)
+
 **English** | [中文](#中文说明) | [Architecture 详细架构](docs/ARCHITECTURE.md) | [Case Study 脱敏案例](examples/case_study_generic_slope/README.md)
 
 > **Layered Multi-Agent Research Orchestrator: From Raw Ideas & Simulations to Publication-Ready Manuscripts**
