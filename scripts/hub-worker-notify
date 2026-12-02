@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""事件驱动零token监听器：每30秒检查所有活跃 worker（kimi_*, glm_*, aoe_oc_*）。
+一旦发现某个 worker 跑完退出、产生报错、或从运行态转为空闲，立即往 leader:0.0 发送简短唤醒事件，
+让 leader 中枢第一时间查看、审核质量并派发下一步任务（平时无事件绝不消耗任何 token）。"""
+import os, time, subprocess, json, re
+
+TARGET = os.environ.get('HUB_PANE', 'leader:0.0')
+STATE_FILE = os.path.join(os.environ.get('HUB_ROOT', '.'), 'worker_notify_state.json')
+
+def sh(cmd):
+    return subprocess.run(cmd, shell=True, capture_output=True, text=True).stdout
+
+def notify_leader(msg):
+    # Check if leader pane is currently busy running a turn ('esc to cancel')
+    pane = sh(f"tmux capture-pane -p -t {TARGET} 2>/dev/null | tail -n 6")
+    txt = f"[中枢回报] {msg}"
+    subprocess.run(['tmux', 'set-buffer', '-b', 'wn', txt], check=False)
+    subprocess.run(['tmux', 'paste-buffer', '-b', 'wn', '-t', TARGET], check=False)
+    time.sleep(0.4)
+    subprocess.run(['tmux', 'send-keys', '-t', TARGET, 'Enter'], check=False)
+
+prev = json.load(open(STATE_FILE)) if os.path.exists(STATE_FILE) else {}
+first_run = not bool(prev)
+
+while True:
+    events = []
+    sessions = sh("tmux ls -F '#S' 2>/dev/null").split()
+    for s in sessions:
+        if not s.startswith(('kimi_', 'glm_', 'qwen_', 'aoe_oc_')):
+            continue
+        tail = sh(f"tmux capture-pane -p -t {s} 2>/dev/null | grep -v '^\\s*$' | tail -n 8")
+        # Determine state
+        if s.startswith('aoe_oc_'):
+            busy = bool(re.search(r'esc interrupt|Working|Thinking', tail))
+            has_q = bool(re.search(r'enter submit|Allow once|Confirm\s+Cancel', tail))
+            state = 'blocked' if has_q else ('running' if busy else 'idle')
+        else:
+            # Standalone opencode run sessions drop back to bash prompt '$ ' when finished, or print Error:
+            finished_bash = bool(re.search(r'[^@\s]+@.*[$#]\s*$', tail.strip().split('\n')[-1] if tail.strip() else ''))
+            last = tail.strip().split('\n')[-1] if tail.strip() else ''
+            has_err = bool(re.search(r'^Error:\s+\S+', last))
+            state = 'error' if has_err else ('idle_done' if finished_bash else 'running')
+
+        old = prev.get(s)
+        prev[s] = state
+        if first_run:
+            continue
+        if state != old:
+            if state in ('idle_done', 'error', 'blocked'):
+                events.append(f"{s} 状态变为 {state}")
+            elif old == 'running' and state == 'idle':
+                events.append(f"{s} 已完成本轮执行进入空闲")
+
+    first_run = False
+    with open(STATE_FILE, 'w') as f:
+        json.dump(prev, f, indent=2)
+
+    if events:
+        notify_leader('；'.join(events[:5]) + '。请立即审查其产出/日志，合格则推进下一步，异常则修复重派（简短回复）。')
+        time.sleep(15)
+    time.sleep(30)

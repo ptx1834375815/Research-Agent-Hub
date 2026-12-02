@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+"""工作区看板：每个工作区 目标/验收完成度/会话状态/最近产出/阻塞/待决策/下一步 -> ~/data/_hub/BOARD.md
+借鉴 agent-kanban/Coral/Batty：leader 读共享看板，按 stale/blocked/done 派工。"""
+import os, re, glob, subprocess, time
+H = os.environ.get('HUB_ROOT', os.path.expanduser('~/hub_workspace'))
+OUT = f'{H}/_hub/BOARD.md'
+def sh(c):
+    return subprocess.run(c, shell=True, capture_output=True, text=True).stdout
+sess = {}
+for s in sh("tmux ls -F '#S' 2>/dev/null").split():
+    if not s.startswith('aoe_'): continue
+    tail = sh(f"tmux capture-pane -p -t {s} | grep -v '^\\s*$' | tail -8")
+    st = ('额度耗尽' if re.search(r'limit reached|usage limit|0% left', tail, re.I) else
+          '等输入' if re.search(r'\(y/n\)|Approve|Allow|Select variant|Press enter', tail) else
+          '在跑' if re.search(r'esc to interrupt|Working|Thinking|⠋|⠙|⠹|■', tail) else '空闲')
+    sess[s] = st
+def newest(d):
+    o = sh(f"timeout 10 find '{d}' -maxdepth 3 -type f -not -path '*/.git/*' -printf '%T@\\n' 2>/dev/null | sort -n | tail -1").strip()
+    return float(o) if o else 0
+def ff(d, pat):
+    return [x for x in sh(f"timeout 10 find '{d}' -maxdepth 3 -name '{pat}' -not -path '*/.git/*' 2>/dev/null").split('\n') if x]
+rows = []
+for d in sorted(glob.glob(f'{H}/*/')):
+    d = d.rstrip('/'); n = os.path.basename(d)
+    if n.startswith(('_', '.')) or n == 'bin': continue
+    plans = glob.glob(f'{d}/_plan_*/PLAN.md') + ff(d,'TASK*.md')[:3]
+    prog = (glob.glob(f'{d}/_plan_*/PROGRESS.md') + glob.glob(f'{d}/PROGRESS.md') + ff(d,'PROGRESS.md'))[:1]
+    done = tot = 0
+    for p in prog + plans[:1]:
+        t = open(p, errors='ignore').read()
+        done += len(re.findall(r'- \[x\]|✅|完成', t)); tot += len(re.findall(r'- \[[ x]\]', t))
+    last = ''
+    if prog:
+        ls = [l.strip() for l in open(prog[0], errors='ignore') if l.strip() and not l.startswith('#')]
+        last = ls[-1][:70] if ls else ''
+    dec = ff(d,'待*决定*.md')
+    age = (time.time() - newest(d)) / 3600
+    ss = [v for k, v in sess.items() if n.lower()[:5] in k.lower()]
+    st = ss[0] if ss else '无会话'
+    flag = ('🔴等你决定' if dec else '🟡停滞>24h' if age > 24 and plans else '🟢' if age < 2 else '⚪')
+    if not plans and not prog and age > 72: continue
+    rows.append(f'| {n} | {st} | {"有" if plans else "缺规划"} | {done}/{tot or "-"} | {age:.0f}h | {flag} | {len(dec)} | {last.replace("|","/")} |')
+with open(OUT, 'w') as f:
+    f.write(f'# 工作区看板 {time.strftime("%Y-%m-%d %H:%M")}\n\n| 工作区 | 会话 | 规划 | 验收/完成标记 | 距最近产出 | 状态 | 待决定文件 | PROGRESS末行 |\n|---|---|---|---|---|---|---|---|\n')
+    f.write('\n'.join(rows) + '\n\n规则：🟡停滞+有规划→派下一步；缺规划且有价值→agy写PLAN；🔴→汇总给用户；在跑→不打扰；额度耗尽→换DeepSeek。\n')
+print(OUT, len(rows))

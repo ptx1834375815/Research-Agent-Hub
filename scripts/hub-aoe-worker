@@ -1,0 +1,50 @@
+#!/bin/bash
+# 用法: hub-aoe-worker 名称 目录 模型(provider/model | codex) "提示词"
+# OpenCode v2 交互模式已移除 -m；启动后在模型选择器中按显示名选模。
+set -u
+n=$1; d=$2; m=$3; p=${4:-}
+case "$m" in
+  codex|kimicode/k3.1-pro|moonshot/kimi-k3.1-pro|dashscope/qwen-plus|zhipu/glm-5.3|deepseek/deepseek-v4-pro) ;;
+  *) echo "Unsupported interactive model: $m" >&2; exit 2 ;;
+esac
+if [ "$m" = codex ]; then
+  C="codex -a never -s workspace-write -c model=gpt-6.2-sol -c model_reasoning_effort=medium"
+else
+  C="opencode --auto"
+fi
+(cd "$d" && ~/.local/bin/aoe add . -t "$n" -g "${AOE_GROUP:-research-hub}" -c "$C" -l >/dev/null 2>&1) || { echo "FAIL $n add"; exit 1; }
+sleep 12
+s=$(tmux ls -F '#S' | grep -m1 "^aoe_${n}_")
+[ -z "$s" ] && { echo "FAIL $n"; exit 1; }
+select_model() {
+  search=$1; expected=$2; variant=${3:-medium}
+  tmux send-keys -t "$s" C-x m; sleep 2
+  tmux send-keys -t "$s" -l "$search"; sleep 2
+  if tmux capture-pane -p -t "$s" | grep -q 'No results found'; then
+    echo "FAIL $n model search: $search"; exit 1
+  fi
+  tmux send-keys -t "$s" Enter; sleep 2
+  if tmux capture-pane -p -t "$s" | grep -q 'Select variant'; then
+    tmux send-keys -t "$s" -l "$variant"; sleep 1; tmux send-keys -t "$s" Enter; sleep 2
+  fi
+  if tmux capture-pane -p -t "$s" | grep -q 'Select variant'; then
+    echo "FAIL $n variant selection: $variant"; exit 1
+  fi
+  tmux capture-pane -p -t "$s" | grep -E "$expected" >/dev/null || {
+    echo "FAIL $n model selection: $m"; exit 1;
+  }
+}
+case "$m" in
+  kimicode/k3.1-pro) select_model 'k3.1 pro kimi for coding' 'Kimi K3.1 Pro.*Kimi (For )?Coding' high ;;
+  moonshot/kimi-k3.1-pro) select_model 'k3.1 pro moonshot' 'Kimi K3.1 Pro Moonshot.*high' high ;;
+  dashscope/qwen-plus) select_model 'qwen plus' 'Qwen.?Plus' ;;
+  zhipu/glm-5.3) select_model 'zhipu' 'GLM-5.3.*Zhipu Coding' ;;
+  deepseek/deepseek-v4-pro)
+    tmux capture-pane -p -t "$s" | grep 'DeepSeek V4 Pro DeepSeek' >/dev/null || \
+      select_model 'v4 pro deepseek' 'DeepSeek V4 Pro DeepSeek' default
+    ;;
+esac
+if [ -n "$p" ]; then
+  tmux send-keys -t "$s" -l "$p"; sleep 2; tmux send-keys -t "$s" Enter
+fi
+echo "$s"

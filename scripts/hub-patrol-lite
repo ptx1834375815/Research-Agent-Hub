@@ -1,0 +1,30 @@
+#!/bin/bash
+# 无LLM巡检：每60分钟推空闲会话、记录待确认操作、SSD/余额/手机上传告警（同事不重复）
+S="${HUB_WATCH_SESSIONS:-proj_a proj_b}"
+F(){ env -u https_proxy -u HTTPS_PROXY -u http_proxy -u HTTP_PROXY -u ALL_PROXY -u all_proxy "$(dirname "$0")/hub-feishu" "$1" >/dev/null 2>&1; }
+HUB_ROOT="${HUB_ROOT:?set HUB_ROOT (see .env.example)}"; L="$HUB_ROOT/log/patrol_lite.log"; declare -A sent
+while true; do
+  echo "$(date -Is) cycle_start" >> "$L"
+  for s in $S; do s=$(tmux ls -F "#S" 2>/dev/null | grep -m1 -E "^(aoe_${s}_[0-9a-f]+|${s})$" || echo $s)
+    [[ -f "$HUB_ROOT/control/leader_dispatch.pause" ]] && continue
+    if [[ -f "$HUB_ROOT/control/${s%%:*}.pause" ]]; then
+      echo "$(date -Is) skip_paused $s" >> "$L"
+      continue
+    fi
+    t=$(tmux capture-pane -p -t "$s" 2>/dev/null | command grep -v '^\s*$' | tail -8)
+    if echo "$t" | command grep -q 'Press enter to confirm'; then
+      echo "$(date -Is) waiting_approval $s" >> "$L"
+    elif grep -q 'Ask Codex to do anything' <<< "$t" && ! grep -q 'esc to interrupt' <<< "$t"; then
+      tmux send-keys -t "$s" '按你上轮写的“下一步”继续，产出落文件，不rm不编造；卡在用户/外部数据就写明并转下一个子任务。' Enter; sleep 2; tmux send-keys -t "$s" Enter; echo "$(date +%F' '%T) push $s" >> $L
+    fi
+  done
+  free=$(df -BG / | awk 'NR==2{gsub("G","",$4);print $4}')
+  [ "$free" -lt 100 ] && [ -z "${sent[ssd]}" ] && { F "SSD剩${free}G，低于100G，请留意（各任务有磁盘闸会自动暂停）。"; sent[ssd]=1; }
+  [ "$free" -ge 120 ] && unset 'sent[ssd]'
+  k="${DEEPSEEK_API_KEY:-}"; b=""; [ -n "$k" ] && b=$(curl -s --noproxy '*' -m 10 -H "Authorization: Bearer $k" https://api.deepseek.com/user/balance | command grep -oE '"total_balance":"[0-9.]+' | cut -d'"' -f4)
+  [ -n "$b" ] && awk "BEGIN{exit !($b<50)}" && [ -z "${sent[ds]}" ] && { F "DeepSeek余额¥$b，低于50元，请充值。"; sent[ds]=1; }
+  h=$(date +%H%M); up=""; [ -n "${LIFECOACH_UPLOAD_LOG:-}" ] && up=$(awk '$2=="[upload]" && $3=="upload" && $4=="accepted:" {last=$1} END {print last}' "$LIFECOACH_UPLOAD_LOG" 2>/dev/null)
+  if [ -n "$up" ] && [ "$h" -ge 0700 ] && [ "$h" -le 2330 ]; then gap=$(( ($(date +%s) - $(date -d "$up" +%s))/60 )); [ "$gap" -gt 30 ] && [ -z "${sent[ph]}" ] && { F "距上次成功接收手机录音约${gap}分钟，请检查录音App和网络。" && sent[ph]=1; }; [ "$gap" -le 30 ] && unset 'sent[ph]'; fi
+  echo "$(date -Is) cycle_end" >> "$L"
+  sleep 3600
+done

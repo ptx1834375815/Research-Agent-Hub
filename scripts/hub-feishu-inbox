@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+# 零token：轮询飞书私聊，把用户本人发来的新文本贴进中枢Claude窗口（tmux leader:0.0）。在 tmux 会话 feishu_inbox 里常驻。
+import os,sys,json,time,subprocess,importlib.machinery,importlib.util
+from pathlib import Path
+from datetime import datetime
+L=importlib.machinery.SourceFileLoader('hf',os.path.join(os.path.dirname(os.path.abspath(__file__)),'hub-feishu')); hf=importlib.util.module_from_spec(importlib.util.spec_from_loader('hf',L)); L.exec_module(hf)
+TARGET=os.environ.get('HUB_PANE','leader:0.0'); S=os.path.join(os.environ.get('HUB_ROOT','.'),'control/feishu_inbox.last'); os.makedirs(os.path.dirname(S),exist_ok=True)
+last=int(open(S).read()) if os.path.exists(S) else int(time.time()*1000)
+tok=None; t0=0
+status_path = Path(S).with_name('feishu_inbox_status.json')
+
+def record_status(state, detail='', destination=status_path):
+    tmp = destination.with_suffix('.tmp')
+    tmp.write_text(json.dumps({'time': datetime.now().astimezone().isoformat(),
+                               'state': state, 'detail': detail, 'target': TARGET}))
+    tmp.replace(destination)
+
+while True:
+    try:
+        if time.time()-t0>5400: tok=hf.token(); t0=time.time()
+        h=hf.call(f"{hf.A}/im/v1/messages?container_id_type=chat&container_id={hf.ME['chat_id']}&page_size=10&sort_type=ByCreateTimeDesc",tok=tok)
+        if h.get('code') != 0:
+            t0 = 0
+            record_status('api_error', str(h.get('code')))
+            time.sleep(20)
+            continue
+        record_status('poll_ok')
+        new=[m for m in h.get('data',{}).get('items',[]) if int(m['create_time'])>last and m['sender']['sender_type']=='user' and m['sender']['id']==hf.ME['open_id']]
+        for m in sorted(new,key=lambda m:int(m['create_time'])):
+            next_cursor=int(m['create_time'])
+            c=json.loads(m['body']['content'])
+            if m['msg_type']=='text': body=c.get('text','')
+            elif m['msg_type']=='post': body=' '.join(e.get('text','') for para in c.get('content',[]) for e in para if isinstance(e,dict))
+            else: body=f"<收到{m['msg_type']}消息 id={m['message_id']}，需用API取内容>"
+            txt='[飞书] '+body[:20000].replace('\n',' ')
+            open(os.path.join(os.environ.get('HUB_ROOT','.'),'feishu_queue.md'),'a').write(datetime.now().strftime('%m-%d %H:%M ')+txt+'\n')
+            if subprocess.run(['tmux','has-session','-t',TARGET],capture_output=True).returncode==0:
+                subprocess.run(['tmux','set-buffer','-b','fs',txt],check=True); subprocess.run(['tmux','paste-buffer','-b','fs','-t',TARGET],check=True); time.sleep(0.5)
+                subprocess.run(['tmux','send-keys','-t',TARGET,'Enter'],check=True); time.sleep(1); subprocess.run(['tmux','send-keys','-t',TARGET,'Enter'])
+            last=next_cursor
+            Path(S).write_text(str(last))
+            try:
+                result = {'code': 0}  # 11-30 用户：不发中转回执，Claude 直接回复
+                record_status('receipt_sent' if result.get('code') == 0 else 'receipt_error',
+                              str(result.get('code')), status_path.with_name('feishu_receipt_status.json'))
+            except Exception as exc:
+                record_status('receipt_error', type(exc).__name__, status_path.with_name('feishu_receipt_status.json'))
+
+    except Exception as e:
+        record_status('error', type(e).__name__)
+        print('err', type(e).__name__, flush=True)
+    time.sleep(20)

@@ -1,0 +1,43 @@
+#!/usr/bin/env python3
+# hub-feishu "文本" | echo 文本 | hub-feishu - | hub-feishu -f 文件1 [文件2 ...]   —— 飞书机器人私聊发给用户本人（不发群）
+import os,sys,json,uuid,mimetypes,urllib.request
+ENVF=os.path.expanduser(os.environ.get('HUB_ENV_FILE',os.path.join(os.environ.get('HUB_ROOT','.'),'.env')))
+env=dict(l.strip().split('=',1) for l in open(ENVF) if '=' in l and not l.startswith('#')) if os.path.exists(ENVF) else {}
+g=lambda k:(os.environ.get(k) or env.get(k,'')).strip('"\'')
+A='https://open.feishu.cn/open-apis'
+def call(u,data=None,tok=None,raw=None,ct='application/json'):
+    h={'Content-Type':ct}
+    if tok:h['Authorization']='Bearer '+tok
+    body=raw if raw is not None else (json.dumps(data).encode() if data else None)
+    try: return json.load(urllib.request.urlopen(urllib.request.Request(u,data=body,headers=h),timeout=300))
+    except urllib.error.HTTPError as e: return {'code':e.code,'msg':e.read()[:300].decode(errors='ignore')}
+def token(): return call(A+'/auth/v3/tenant_access_token/internal',{'app_id':g('FEISHU_APP_ID'),'app_secret':g('FEISHU_APP_SECRET')})['tenant_access_token']
+ME=json.load(open(os.path.expanduser(os.environ.get('FEISHU_ME_JSON',os.path.join(os.environ.get('HUB_ROOT','.'),'control/feishu_me.json')))))
+LIFE='--life' in sys.argv and bool(ME.get('life_chat_id'))
+if '--life' in sys.argv: sys.argv.remove('--life')
+def send(tok,mtype,content):
+    rt,rid=('chat_id',ME['life_chat_id']) if LIFE else ('open_id',ME['open_id'])
+    return call(A+'/im/v1/messages?receive_id_type='+rt,{'receive_id':rid,'msg_type':mtype,'content':json.dumps(content,ensure_ascii=False)},tok)
+def multipart(fields,fname,blob):
+    b=uuid.uuid4().hex; out=b''
+    for k,v in fields.items(): out+=f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+    key='image' if 'image_type' in fields else 'file'
+    out+=f'--{b}\r\nContent-Disposition: form-data; name="{key}"; filename="{fname}"\r\nContent-Type: application/octet-stream\r\n\r\n'.encode()+blob+f'\r\n--{b}--\r\n'.encode()
+    return out,'multipart/form-data; boundary='+b
+def sendfile(tok,p):
+    n=os.path.basename(p); sz=os.path.getsize(p); ext=n.rsplit('.',1)[-1].lower()
+    if ext in('png','jpg','jpeg','gif','webp','bmp') and sz<10*2**20:
+        raw,ct=multipart({'image_type':'message'},n,open(p,'rb').read()); r=call(A+'/im/v1/images',tok=tok,raw=raw,ct=ct)
+        return send(tok,'image',{'image_key':r['data']['image_key']}) if r.get('code')==0 else r
+    if sz>30*2**20: return {'code':-1,'msg':f'{n} {sz>>20}MB 超过飞书30MB上限，未发送'}
+    ft={'mp4':'mp4','pdf':'pdf','doc':'doc','docx':'doc','xls':'xls','xlsx':'xls','ppt':'ppt','pptx':'ppt','opus':'opus'}.get(ext,'stream')
+    raw,ct=multipart({'file_type':ft,'file_name':n},n,open(p,'rb').read()); r=call(A+'/im/v1/files',tok=tok,raw=raw,ct=ct)
+    return send(tok,'media' if ft=='mp4' else 'file',{'file_key':r['data']['file_key']}) if r.get('code')==0 else r
+if __name__=='__main__':
+    tok=token(); a=sys.argv[1:]
+    if a and a[0]=='-f':
+        for p in a[1:]:
+            r=sendfile(tok,p); print('feishu',os.path.basename(p),r.get('code'),str(r.get('msg'))[:200])
+    else:
+        text=a[0] if a and a[0]!='-' else sys.stdin.read()
+        r=send(tok,'text',{'text':text[:3800]}); print('feishu',r.get('code'),r.get('msg'))

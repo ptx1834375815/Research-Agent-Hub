@@ -1,0 +1,416 @@
+#!/usr/bin/python3
+"""Supervise the hub's primary and dedicated standby terminal sessions."""
+
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import signal
+import subprocess
+import time
+
+
+HUB = Path(os.environ.get("HUB_ROOT", str(Path.home() / "hub_workspace"))) / "_hub"
+CONTROL = HUB / "control"
+STATE = CONTROL / "leader_failover.active"
+LOG = HUB / "log" / "leader_failover.log"
+PRIMARY = os.environ.get("LEADER_SESSION", "leader-0")
+AGY_STANDBYS = {
+    "agy_kimicode": ("hub-leader-agy-kimicode", "k3.1-pro"),
+    "agy_moonshot": ("hub-leader-agy-moonshot", "kimi-k3.1-pro"),
+}
+STANDBYS = (
+    ("agy_kimicode", r"for shortcuts\s+.*(?<![\w-])k3\.1-pro(?:\s*·.*)?\s*$"),
+    ("agy_moonshot", r"for shortcuts\s+.*\bkimi-k3\.1-pro(?:\s*·.*)?\s*$"),
+    ("leader_kimicode", r"Build.*Kimi K3\.1 Pro.*Kimi (?:For )?Coding"),
+    ("leader_moonshot", r"Build.*Kimi K3\.1 Pro Moonshot"),
+    ("leader_glm", r"Build.*GLM-5\.3 Zhipu Coding"),
+    ("leader_qwen", r"Build.*Qwen Plus.*DashScope"),
+)
+FAILURE = re.compile(
+    r"(?:third.party|individual|provider|model|weekly|hourly) quota reached|"
+    r"usage limit(?: reached| exceeded)?|reached your .*usage limit|"
+    r"RESOURCE_EXHAUSTED|insufficient[_ ]quota|quota exceeded|rate_limit_error|"
+    r"rate limit (?:reached|exceeded)|insufficient balance|credit balance is too low|"
+    r"(?:HTTP|status(?: code)?\s*[:=]?)\s+(?:401|402|403|429|502|503|504)\b|"
+    r"session failed|agent executor error|failed to construct executor|"
+    r"could not reach kimi api|api connection failed|invalid api key|model unavailable|"
+    r"error fetching (?:model|response)",
+    re.IGNORECASE,
+)
+PRIMARY_RESET = re.compile(r"Model set to|Conversation already open|^\s*>\s+(?!/)", re.IGNORECASE)
+STANDBY_RESET = re.compile(r"Switched model to|LEADER-TAKEOVER [a-f0-9]+", re.IGNORECASE)
+BUSY = re.compile(
+    r"esc to cancel|esc interrupt|press up to edit queued|"
+    r"awaiting (?:approval|permission)|approve or deny|running command\.\.\.",
+    re.IGNORECASE,
+)
+PICKER = re.compile(r"select (?:a )?(?:model|variant)|switch model|type to search", re.IGNORECASE)
+WAITING_MODEL = re.compile(r"loading\.\.\.|generating response|waiting for (?:the )?model", re.IGNORECASE)
+
+
+def command(*args):
+    return subprocess.run(args, text=True, capture_output=True, timeout=8)
+
+
+def tmux(*args):
+    return command("tmux", *args)
+
+
+def record(message):
+    now = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    with LOG.open("a", encoding="utf-8") as file:
+        file.write(f"{now} {message}\n")
+    print(message, flush=True)
+
+
+def snapshot(target, primary=False):
+    position = tmux("display-message", "-p", "-t", target,
+                    "#{pane_id}|#{window_id}|#{pane_dead}|#{pane_current_command}|#{pane_tty}")
+    if position.returncode:
+        return None
+    pane, window, dead, process, tty = position.stdout.strip().split("|")
+    if dead == "1" or process not in ({"agy", "python3", "python"} if primary else {"bash", "opencode", "zsh", "sh"}):
+        return None
+    result = tmux("capture-pane", "-p", "-t", pane)
+    return None if result.returncode else (pane, window, tty, result.stdout)
+
+
+def fault(screen, primary):
+    lines = [line for line in screen.splitlines() if line.strip()]
+    if BUSY.search("\n".join(lines[-12:])):
+        return None
+    reset = PRIMARY_RESET if primary else STANDBY_RESET
+    for line in reversed(lines):
+        if FAILURE.search(line):
+            return "quota" if re.search(r"quota|429|402|credit|balance|usage limit|rate[_ ]limit", line, re.I) else "api_or_session"
+        if reset.search(line):
+            return None
+    return None
+
+
+def stalled_model(screen, previous, since):
+    lines = "\n".join(screen.splitlines()[-16:])
+    if not WAITING_MODEL.search(lines) or re.search(r"running command|approval|permission", lines, re.I):
+        return None, 0, False
+    screen = re.sub(r"[\u2800-\u28ff]|\b\d+[sm]\b", "", screen)
+    if screen != previous:
+        return screen, time.monotonic(), False
+    return screen, since, time.monotonic() - since > 600
+
+
+def primary_processes(tty):
+    if not tty:
+        return []
+    process = command("ps", "-t", tty.removeprefix("/dev/"), "-o", "pid=,ppid=,pgid=,tpgid=,comm=")
+    processes = {fields[0]: fields for fields in (line.split() for line in process.stdout.splitlines())}
+    for pid, parent, group, foreground, name in processes.values():
+        if group == foreground and name == "agy":
+            # Stop the shell first so job control keeps the same foreground process.
+            pids = [pid]
+            if parent in processes and processes[parent][-1] in {"bash", "zsh", "sh", "python3"}:
+                pids.insert(0, parent)
+            return [
+                {"pid": int(value), "started": process_start(value)}
+                for value in pids
+            ]
+    return []
+
+
+def process_start(pid):
+    return (Path("/proc") / str(pid) / "stat").read_text().rpartition(") ")[2].split()[19]
+
+
+def process_signal(process, sig):
+    pid = process["pid"]
+    try:
+        if process_start(pid) == process["started"]:
+            os.kill(pid, sig)
+    except (FileNotFoundError, ProcessLookupError):
+        pass
+
+
+def foreground_groups(process):
+    pid = process["pid"]
+    try:
+        if process_start(pid) != process["started"]:
+            return None
+    except FileNotFoundError:
+        return None
+    result = command("ps", "-p", str(pid), "-o", "pgid=,tpgid=")
+    return tuple(result.stdout.split()) if result.returncode == 0 else None
+
+
+def resume_primary(paused):
+    if not paused:
+        return True
+    agent = paused[-1]
+    groups = foreground_groups(agent)
+    if groups is None or groups[0] == groups[1]:
+        for process in reversed(paused):
+            process_signal(process, signal.SIGCONT)
+        return True
+    if len(paused) != 2 or foreground_groups(paused[0]) != (groups[1], groups[1]):
+        return False
+    target = f"{PRIMARY}:0.0"
+    if tmux("display-message", "-p", "-t", target, "#{pane_current_command}").stdout.strip() != "bash":
+        return False
+    process_signal(paused[0], signal.SIGCONT)
+    # Bash may reclaim the terminal on stop. Bring back the exact stopped job.
+    fg = (
+        f"""job=$(jobs -l | awk -v target={agent['pid']} '$2==target {{print $1; exit}}'); """
+        """job=${job#?}; job=${job%%]*}; [ -z "$job" ] || fg "%$job" """
+    )
+    if tmux("send-keys", "-t", target, "C-u").returncode:
+        return False
+    if tmux("send-keys", "-t", target, "-l", "--", fg).returncode:
+        return False
+    if tmux("send-keys", "-t", target, "Enter").returncode:
+        return False
+    time.sleep(0.4)
+    return foreground_groups(agent) == (groups[0], groups[0])
+
+
+def load_state():
+    try:
+        return json.loads(STATE.read_text())
+    except FileNotFoundError:
+        return {}
+
+
+def save_state(state):
+    temporary = STATE.with_suffix(".tmp")
+    temporary.write_text(json.dumps(state, ensure_ascii=False) + "\n")
+    temporary.replace(STATE)
+
+
+def primary_conversation(primary):
+    if primary:
+        processes = primary_processes(primary[2])
+        if processes:
+            for link in (Path("/proc") / str(processes[-1]["pid"]) / "fd").glob("*"):
+                try:
+                    target = str(link.readlink())
+                except OSError:
+                    continue
+                match = re.search(r"/presence/([0-9a-f-]{36})\.lock$", target)
+                if match:
+                    return match[1]
+    return None
+
+
+def start_agy_standby(session, model, conversation):
+    argv = ["/usr/bin/python3", os.environ.get("AGY_KIMI_PY", str(Path.home() / ".agents/agy_kimi.py")), "--model", model]
+    if conversation:
+        argv += ["--conversation", conversation]
+    return tmux("new-session", "-d", "-s", session, "-n", "agy-kimi",
+                "-c", str(Path.home()), f"exec {shlex.join(argv)}").returncode == 0
+
+
+def ready_standby(excluded, conversation=None):
+    result = tmux("list-sessions", "-F", "#{session_name}")
+    if result.returncode:
+        return None
+    sessions = result.stdout.splitlines()
+    for name, model in STANDBYS:
+        retry_after = excluded.get(name, 0)
+        if retry_after > time.time():
+            continue
+        if name in AGY_STANDBYS:
+            session, backend = AGY_STANDBYS[name]
+            if session not in sessions and not start_agy_standby(session, backend, conversation):
+                continue
+            targets = (session,)
+            attempts = 12
+        else:
+            pattern = re.compile(rf"aoe_{name}_[0-9a-f]{{8}}")
+            targets = (item for item in sessions if pattern.fullmatch(item))
+            attempts = 1
+        for session in targets:
+            for _ in range(attempts):
+                view = snapshot(f"{session}:0.0", name in AGY_STANDBYS)
+                if view is not None:
+                    screen = view[-1]
+                    footer = "\n".join([line for line in screen.splitlines() if line.strip()][-14:])
+                    if BUSY.search(footer) or PICKER.search(footer) or (not retry_after and fault(screen, name in AGY_STANDBYS)):
+                        break
+                    if re.search(model, footer):
+                        return name, session, view
+                if attempts > 1:
+                    time.sleep(0.35)
+    return None
+
+
+def show_standby(session, window):
+    if tmux("has-session", "-t", f"={PRIMARY}").returncode:
+        return
+    linked = tmux("list-windows", "-t", PRIMARY, "-F", "#{window_id}").stdout.splitlines()
+    if window not in linked:
+        tmux("link-window", "-d", "-s", f"{session}:0", "-t", f"{PRIMARY}:")
+    tmux("select-window", "-t", f"{PRIMARY}:{window}")
+
+
+def take_over(state, primary, reason, notify=True):
+    state["conversation"] = primary_conversation(primary) or state.get("conversation")
+    selected = ready_standby(state.get("excluded", {}), state["conversation"])
+    if selected is None:
+        return False
+    name, session, (pane, window, _, _) = selected
+    marker = os.urandom(4).hex()
+    prompt = (
+        f"LEADER-TAKEOVER {marker}。你是当前唯一备用科研中枢，原因 {reason}。"
+        f"先读 {HUB / 'HANDOFF_leader_failover.md'} 和最近相关日志，核对 aoe ps。"
+        "沿用原来已授权的任务、暂停标记和分工，只补未被其他窗口执行的下一步。"
+        "优先收集状态和验证产出，发现冲突先保持现状。"
+        "禁止读取密钥、对外发送或创建定时任务。完成一次接管轮次后保留控制权并等下一条用户消息。"
+    )
+    if not state.get("paused") and primary:
+        processes = primary_processes(primary[2])
+        if not processes:
+            return False
+        state["paused"] = processes
+    state.update(owner=name, session=session, pane=pane, marker=marker, reason=reason, started=time.time())
+    save_state(state)
+    for process in state.get("paused", ()):
+        process_signal(process, signal.SIGSTOP)
+    if notify:
+        inserted = tmux("send-keys", "-t", pane, "-l", "--", prompt).returncode == 0
+        if inserted:
+            time.sleep(0.5)
+        if not inserted or tmux("send-keys", "-t", pane, "Enter").returncode:
+            state["excluded"][name] = time.time() + 300
+            state.update(owner="unavailable", pane="", session="")
+            save_state(state)
+            record(f"takeover_input_failed standby={name}")
+            return False
+    show_standby(session, window)
+    record(f"takeover standby={name} session={session} reason={reason} marker={marker}")
+    return True
+
+
+def monitor():
+    strikes = 0
+    last_problem = None
+    previous_screen = None
+    waiting_since = 0
+    record(f"watchdog_running primary={PRIMARY}")
+    while True:
+        state = load_state()
+        state.setdefault("excluded", {})
+        return_request = CONTROL / "leader_failover.release"
+        if return_request.exists():
+            stamp = return_request.stat().st_mtime_ns
+            if stamp != state.get("release_stamp") and release(state, stamp):
+                strikes = 0
+                last_problem = None
+                time.sleep(15)
+                continue
+        view = snapshot(f"{PRIMARY}:0.0", True)
+        owner = state.get("owner", "primary")
+        active = None
+        if owner == "primary":
+            active = view
+            conversation = primary_conversation(view)
+            if conversation and conversation != state.get("conversation"):
+                state["conversation"] = conversation
+                save_state(state)
+            problem = "primary_missing" if view is None else fault(view[-1], True)
+        elif owner == "unavailable":
+            problem = "no_available_standby"
+        else:
+            active = snapshot(state["pane"], owner in AGY_STANDBYS) if state.get("pane") else None
+            problem = "standby_missing" if active is None else fault(active[-1], owner in AGY_STANDBYS)
+        previous_screen, waiting_since, stalled = stalled_model(
+            active[-1] if active else "", previous_screen, waiting_since
+        )
+        if owner == "primary" and not problem and stalled:
+            problem = "model_wait_stalled"
+        trigger = CONTROL / "leader_failover.now"
+        if trigger.exists():
+            stamp = trigger.stat().st_mtime_ns
+            if stamp != state.get("manual_stamp"):
+                state["manual_stamp"] = stamp
+                save_state(state)
+                if owner in ("primary", "unavailable") and (view is None or not BUSY.search("\n".join(view[-1].splitlines()[-14:]))):
+                    problem = "manual"
+                    strikes = 1
+                    last_problem = problem
+        if problem is None:
+            strikes = 0
+        else:
+            strikes = strikes + 1 if last_problem == problem else 1
+            if strikes == 2 or strikes > 2 and strikes % 6 == 0:
+                if owner not in ("primary", "unavailable"):
+                    if owner in AGY_STANDBYS and not exit_agy_standby(state):
+                        time.sleep(15)
+                        continue
+                    state["excluded"][owner] = time.time() + (18000 if problem == "quota" else 1200)
+                    if owner == "agy_kimicode" and problem == "quota":
+                        state["excluded"]["leader_kimicode"] = state["excluded"][owner]
+                    state.update(owner="unavailable", pane="", session="")
+                    save_state(state)
+                if take_over(state, view, problem):
+                    strikes = 0
+                elif strikes == 2:
+                    record(f"no_idle_standby reason={problem}")
+        last_problem = problem
+        time.sleep(15)
+
+
+def release(state, stamp):
+    owner = state.get("owner")
+    current = snapshot(state["pane"], owner in AGY_STANDBYS) if state.get("pane") else None
+    if current and BUSY.search("\n".join(current[-1].splitlines()[-16:])):
+        return False
+    if owner in AGY_STANDBYS and not exit_agy_standby(state):
+        return False
+    if not resume_primary(state.get("paused", [])):
+        return False
+    save_state({
+        "owner": "primary", "manual_stamp": state.get("manual_stamp"), "release_stamp": stamp,
+        "excluded": state.get("excluded", {}), "conversation": state.get("conversation"),
+    })
+    tmux("select-window", "-t", f"{PRIMARY}:0")
+    record("leader_returned_to_primary")
+    return True
+
+
+def exit_agy_standby(state):
+    pane = state.get("pane")
+    if not pane or snapshot(pane, True) is None:
+        return True
+    tmux("send-keys", "-t", pane, "-l", "--", "/exit")
+    time.sleep(0.3)
+    tmux("send-keys", "-t", pane, "Enter")
+    for _ in range(10):
+        if snapshot(pane, True) is None:
+            return True
+        time.sleep(0.25)
+    return False
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--status", action="store_true")
+    group.add_argument("--release", action="store_true")
+    args = parser.parse_args()
+    if args.status:
+        state = load_state()
+        print("owner =", state.get("owner", "primary"), "session =", state.get("session") or PRIMARY)
+        return
+    if args.release:
+        # The running watcher honors this request in its next poll.
+        (CONTROL / "leader_failover.release").touch()
+        print("已提交交回请求")
+        return
+    with (CONTROL / "leader_failover.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        monitor()
+
+
+if __name__ == "__main__":
+    main()
