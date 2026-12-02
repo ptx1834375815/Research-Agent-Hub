@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""工作区看板：每个工作区 目标/验收完成度/会话状态/最近产出/阻塞/待决策/下一步 -> ~/data/_hub/BOARD.md
+"""工作区看板：每个工作区 目标/验收完成度/会话状态/最近产出/阻塞/待决策/下一步 -> $HUB_ROOT/_hub/BOARD.md
 借鉴 agent-kanban/Coral/Batty：leader 读共享看板，按 stale/blocked/done 派工。"""
 import os, re, glob, subprocess, time
 H = os.environ.get('HUB_ROOT', os.path.expanduser('~/hub_workspace'))

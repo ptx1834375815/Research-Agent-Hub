@@ -9,3 +9,5 @@ __pycache__/
 data/
 raw_audio/
 private/
+workspace/
+*.state
